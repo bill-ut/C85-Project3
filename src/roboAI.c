@@ -733,6 +733,7 @@ void AI_main(struct RoboAI *ai, struct blob *blobs, void *state)
        }
        old_dx=ai->st.sdx;
        old_dy=ai->st.sdy;
+       heading_init(ai->st.sdx,ai->st.sdy);	// start heading tracker from the corrected direction
    }
   
    if (ai->st.opp!=NULL)
@@ -795,285 +796,549 @@ void AI_main(struct RoboAI *ai, struct blob *blobs, void *state)
  there.
 **********************************************************************************/
 
+
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
 
-/* ---------------- Penalty parameters ---------------- */
-double prekick_alignment_offset = -1;
-double prekick_position_tolerance = -1;
-double prekick_angle_tolerance = -1;
+// Penalty / kick parameters
+double prekick_alignment_offset=200;	// distance behind the ball (pixels) where we line up
+double prekick_position_tolerance=25;	// how close to that spot counts as being there
+double prekick_angle_tolerance=8;	// degrees
 
-/* ---------------- Movement tuning: (to be adjusted) ---------------- */
-#define TURN_SIGN        1      // If the bot spins AWAY from its target, change to -1
-#define DRIVE_POWER      30     // Forward power when driving to a point
-#define SPIN_POWER_MAX   25     // Spin power when far off target (keep low: fast spins confuse heading tracking)
-#define SPIN_POWER_MIN   10     // Spin power when nearly aligned (too low and the motors stall)
-#define STEER_GAIN       25.0   // Extra wheel power per radian of heading error while driving
-#define ANGLE_TOL        (6.0 * M_PI / 180.0)   // "Aligned" if within 6 degrees
-#define TURN_FIRST_ANGLE (35.0 * M_PI / 180.0)  // More off than this: spin in place before driving
-#define ARRIVE_TOL       25.0   // Pixels: "arrived" at a point
-#define SLOW_DIST        120.0  // Pixels: halve speed when this close to the target
-#define KICK_POWER       80     // Push-kick burst power
-#define KICK_FRAMES      6      // Push-kick burst length, in camera frames
+// Movement constants (tuned in the lab)
+#define TURN_SIGN -1		// flip this if the bot turns away from the target
+#define DRIVE_POWER 30
+#define SPIN_POWER_MAX 25
+#define SPIN_POWER_MIN 10	// below this the motors stall
+#define STEER_GAIN 25.0
+#define ANGLE_TOL (6.0*M_PI/180.0)
+#define TURN_FIRST_ANGLE (35.0*M_PI/180.0)	// if the target is more off than this, turn in place first
+#define ARRIVE_TOL 18.0
+#define SLOW_DIST 120.0
+#define KICK_POWER 80
+#define KICK_FRAMES 6
 
-static int cmd_dir = 0;         // Last drive command: +1 forward, -1 reverse, 0 spin/stopped
-
-/* ---------------- Small helpers ---------------- */
+static int cmd_dir=0;		// 1 = driving forward, -1 = backward, 0 = turning/stopped
 
 static char clamp_power(double p)
 {
- if (p > 100) p = 100;
- if (p < -100) p = -100;
+ if (p>100) p=100;
+ if (p<-100) p=-100;
  return (char)p;
 }
 
 double dist(double x1, double y1, double x2, double y2)
 {
- return sqrt((x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1));
+ return sqrt((x2-x1)*(x2-x1)+(y2-y1)*(y2-y1));
 }
 
-/* Signed angle (radians, -pi..pi) to rotate vector (ax,ay) onto (bx,by).
-   Positive = clockwise on screen (image y points down). */
+// angle from vector a to vector b in radians (-pi..pi), positive is clockwise on screen
 double signed_angle(double ax, double ay, double bx, double by)
 {
- return atan2(ax * by - ay * bx, ax * bx + ay * by);
+ return atan2(ax*by-ay*bx,ax*bx+ay*by);
 }
 
-/* Consistent unit heading for our bot. The blob direction (sdx,sdy) is valid
-   even while spinning but can flip 180 degrees between frames, so we keep it
-   pointing the same way as last frame. While driving, the motion vector is
-   reliable, so we use it to fix the sign instead.
-   Returns 0 if our bot isn't visible. */
+/*
+ Heading tracking.
+ sdx,sdy comes from the blob shape every frame, so it can point backwards.
+ We keep the last heading and flip the new one if it disagrees. When we
+ are driving we use the motion vector instead since that one is reliable.
+*/
+static double last_x=0, last_y=0;
+
+void heading_init(double x, double y)
+{
+ double m=sqrt(x*x+y*y);
+ if (m<1e-6)
+ {
+  last_x=0;
+  last_y=0;
+  return;
+ }
+ last_x=x/m;
+ last_y=y/m;
+}
+
 int get_heading(struct RoboAI *ai, double *hx, double *hy)
 {
- static double last_x = 0, last_y = 0;
- double dx, dy, m, rx, ry;
+ double dx,dy,m,rx,ry;
 
- if (ai->st.self == NULL) return 0;
- dx = ai->st.sdx;
- dy = ai->st.sdy;
- m = sqrt(dx * dx + dy * dy);
- if (m < 1e-6) return 0;
- dx /= m;
- dy /= m;
+ if (ai->st.self==NULL) return 0;
+ dx=ai->st.sdx;
+ dy=ai->st.sdy;
+ m=sqrt(dx*dx+dy*dy);
+ if (m<1e-6) return 0;
+ dx/=m;
+ dy/=m;
 
- if (last_x == 0 && last_y == 0)  // First call after self-ID: AI_main already flipped sdx to match motion
+ if (last_x==0&&last_y==0)		// not set yet, use motion vector if there is one
  {
-  last_x = dx;
-  last_y = dy;
+  if (ai->st.smx!=0||ai->st.smy!=0)
+  {
+   last_x=ai->st.smx;
+   last_y=ai->st.smy;
+  }
+  else
+  {
+   last_x=dx;
+   last_y=dy;
+  }
  }
 
- if (cmd_dir != 0 && (ai->st.smx != 0 || ai->st.smy != 0))
+ if (cmd_dir!=0&&(ai->st.smx!=0||ai->st.smy!=0))
  {
-  rx = cmd_dir * ai->st.smx;  // Driving: trust the motion vector
-  ry = cmd_dir * ai->st.smy;
+  rx=cmd_dir*ai->st.smx;
+  ry=cmd_dir*ai->st.smy;
  }
  else
  {
-  rx = last_x;  // Spinning or stopped: stay consistent with last frame
-  ry = last_y;
+  rx=last_x;
+  ry=last_y;
  }
 
- if (dx * rx + dy * ry < 0)
+ if (dx*rx+dy*ry<0)
  {
-  dx = -dx;
-  dy = -dy;
+  dx=-dx;
+  dy=-dy;
  }
 
- last_x = dx;
- last_y = dy;
- *hx = dx;
- *hy = dy;
+ last_x=dx;
+ last_y=dy;
+ *hx=dx;
+ *hy=dy;
  return 1;
 }
 
-/* Signed angle from our heading to point (tx,ty). Returns 0 if we can't see ourselves. */
 int angle_to(struct RoboAI *ai, double tx, double ty, double *ang)
 {
- double hx, hy;
- if (!get_heading(ai, &hx, &hy)) return 0;
- *ang = signed_angle(hx, hy, tx - ai->st.self->cx, ty - ai->st.self->cy);
+ double hx,hy;
+ if (!get_heading(ai,&hx,&hy)) return 0;
+ *ang=signed_angle(hx,hy,tx-ai->st.self->cx,ty-ai->st.self->cy);
  return 1;
 }
 
-/* ---------------- Low level instructions ----------------
-   All of these are called once per frame and return right away.
-   They never wait, so the camera loop keeps running. */
-
+/*
+ Low level movement. These are called once per frame and return right
+ away (AI_main can't block).
+*/
 void stop(struct RoboAI *ai)
 {
- BT_all_stop(1);  // 1 = active brake
- cmd_dir = 0;
+ BT_all_stop(1);
+ cmd_dir=0;
 }
 
-/* Drive straight. power > 0 forward (tongs first), < 0 reverse. */
 void move(struct RoboAI *ai, double power)
 {
- BT_drive(LEFT_MOTOR, RIGHT_MOTOR, clamp_power(power));
- cmd_dir = (power > 0) ? 1 : ((power < 0) ? -1 : 0);
+ BT_drive(LEFT_MOTOR,RIGHT_MOTOR,clamp_power(power));
+ if (power>0) cmd_dir=1;
+ else if (power<0) cmd_dir=-1;
+ else cmd_dir=0;
 }
 
-/* Spin in place to reduce 'angle' (radians, + = clockwise on screen).
-   Pass in the remaining error every frame. Returns 1 (and stops) once within ANGLE_TOL. */
+// turn in place, angle is how much we still need to turn. returns 1 when close enough
 int rotate(struct RoboAI *ai, double angle)
 {
  double p;
 
- if (fabs(angle) < ANGLE_TOL)
+ if (fabs(angle)<ANGLE_TOL)
  {
   stop(ai);
   return 1;
  }
 
- p = SPIN_POWER_MIN + (SPIN_POWER_MAX - SPIN_POWER_MIN) * fmin(fabs(angle) / M_PI, 1.0);
- if (angle * TURN_SIGN > 0)
-  BT_turn(LEFT_MOTOR, clamp_power(p), RIGHT_MOTOR, clamp_power(-p));
+ p=SPIN_POWER_MIN+(SPIN_POWER_MAX-SPIN_POWER_MIN)*fmin(fabs(angle)/M_PI,1.0);	// slow down near the target
+ if (angle*TURN_SIGN>0)
+  BT_turn(LEFT_MOTOR,clamp_power(p),RIGHT_MOTOR,clamp_power(-p));
  else
-  BT_turn(LEFT_MOTOR, clamp_power(-p), RIGHT_MOTOR, clamp_power(p));
- cmd_dir = 0;
+  BT_turn(LEFT_MOTOR,clamp_power(-p),RIGHT_MOTOR,clamp_power(p));
+ cmd_dir=0;
  return 0;
 }
 
-/* Push-kick (no kicker yet): short fast burst forward, then brake.
-   Call every frame while in the kick state. Returns 1 when the kick is finished. */
+// no kicker on the bot, so a kick is a short fast push forward. kick(ai,0) cancels it
 int kick(struct RoboAI *ai, double power)
 {
- static int frames = 0;
+ static int frames=0;
 
- if (frames < KICK_FRAMES)
+ if (power==0)
  {
-  move(ai, power);
+  stop(ai);
+  frames=0;
+  return 1;
+ }
+
+ if (frames<KICK_FRAMES)
+ {
+  move(ai,power);
   frames++;
   return 0;
  }
  stop(ai);
- frames = 0;
+ frames=0;
  return 1;
 }
 
-/* ---------------- High level instructions ---------------- */
-
-/* Turn in place to face direction (dir_x, dir_y). Returns 1 once aligned. */
+/*
+ Higher level movement
+*/
 int set_heading(struct RoboAI *ai, double dir_x, double dir_y)
 {
- double hx, hy;
+ double hx,hy;
 
- if (!get_heading(ai, &hx, &hy))
+ if (!get_heading(ai,&hx,&hy))
  {
   stop(ai);
   return 0;
  }
- return rotate(ai, signed_angle(hx, hy, dir_x, dir_y));
+ return rotate(ai,signed_angle(hx,hy,dir_x,dir_y));
 }
 
-/* Drive to point (target_x, target_y), steering as it goes.
-   Spins in place first if the target is far off to the side.
-   Returns 1 (and stops) once within ARRIVE_TOL pixels. */
+// drive to (target_x,target_y). returns 1 when we get there
 int move_to(struct RoboAI *ai, double target_x, double target_y)
 {
- double ang, d, base, corr;
+ double ang,d,base,corr,hx,hy;
 
- if (ai->st.self == NULL)
+ if (ai->st.self==NULL)
  {
   stop(ai);
   return 0;
  }
 
- // Debug: red cross on the target (clears the whole display list each frame)
- ai->DPhead = clearDP(ai->DPhead);
- ai->DPhead = addCross(ai->DPhead, (int)target_x, (int)target_y, 10, 255, 0, 0);
+ ai->DPhead=addCross(ai->DPhead,(int)target_x,(int)target_y,10,255,0,0);		// target (red)
+ if (get_heading(ai,&hx,&hy))
+  ai->DPhead=addVector(ai->DPhead,(int)ai->st.self->cx,(int)ai->st.self->cy,hx,hy,80,0,255,0);	// heading (green)
 
- d = dist(ai->st.self->cx, ai->st.self->cy, target_x, target_y);
- if (d < ARRIVE_TOL)
+ d=dist(ai->st.self->cx,ai->st.self->cy,target_x,target_y);
+ if (d<ARRIVE_TOL)
  {
   stop(ai);
   return 1;
  }
 
- if (!angle_to(ai, target_x, target_y, &ang))
+ if (!angle_to(ai,target_x,target_y,&ang))
  {
   stop(ai);
   return 0;
  }
 
- if (fabs(ang) > TURN_FIRST_ANGLE)
+ if (fabs(ang)>TURN_FIRST_ANGLE)
  {
-  rotate(ai, ang);
+  rotate(ai,ang);
   return 0;
  }
 
- base = (d < SLOW_DIST) ? DRIVE_POWER / 2.0 : DRIVE_POWER;
- corr = STEER_GAIN * ang * TURN_SIGN;
- if (corr > base) corr = base;
- if (corr < -base) corr = -base;
- BT_turn(LEFT_MOTOR, clamp_power(base + corr), RIGHT_MOTOR, clamp_power(base - corr));
- cmd_dir = 1;
+ if (d<SLOW_DIST) base=DRIVE_POWER/2.0;
+ else base=DRIVE_POWER;
+ corr=STEER_GAIN*ang*TURN_SIGN;
+ if (corr>base) corr=base;
+ if (corr<-base) corr=-base;
+ BT_turn(LEFT_MOTOR,clamp_power(base+corr),RIGHT_MOTOR,clamp_power(base-corr));
+ cmd_dir=1;
  return 0;
 }
 
-/* ---------------- Robot state checks ---------------- */
+/*
+ Field / ball geometry
+*/
+#define FIELD_W 1024.0
+#define FIELD_H 768.0
+#define FIELD_MARGIN 70.0	// keep the bot centre this far from the walls
+#define GOAL_LINE_MARGIN 40.0
+#define BALL_REACH 100.0	// distance from bot centre to ball when the ball is in the tongs
+#define WALL_STOP 20.0
+#define CLEAR_R 90.0		// how far to stay from the ball when going around it
+#define MIN_OFFSET (BALL_REACH+20.0)
+#define CREEP_POWER 15
+#define LOOKAHEAD 60.0
+#define PUSH_FRAMES 10
+
+static void clamp_to_field(double *x, double *y)
+{
+ if (*x<FIELD_MARGIN) *x=FIELD_MARGIN;
+ if (*x>FIELD_W-FIELD_MARGIN) *x=FIELD_W-FIELD_MARGIN;
+ if (*y<FIELD_MARGIN) *y=FIELD_MARGIN;
+ if (*y>FIELD_H-FIELD_MARGIN) *y=FIELD_H-FIELD_MARGIN;
+}
+
+// goal we are shooting at (side 0 = our side is the left, so shoot right)
+void goal_position(struct RoboAI *ai, double *gx, double *gy)
+{
+ if (ai->st.side==0) *gx=FIELD_W;
+ else *gx=0.0;
+ *gy=FIELD_H/2.0;
+}
+
+// unit vector from the goal to the ball, i.e. the direction "behind" the ball
+static int behind_dir(struct RoboAI *ai, double *ux, double *uy)
+{
+ double gx,gy,m;
+
+ if (ai->st.ball==NULL) return 0;
+ goal_position(ai,&gx,&gy);
+ *ux=ai->st.ball->cx-gx;
+ *uy=ai->st.ball->cy-gy;
+ m=sqrt((*ux)*(*ux)+(*uy)*(*uy));
+ if (m<1e-6) return 0;
+ *ux/=m;
+ *uy/=m;
+ return 1;
+}
+
+// spot behind the ball to line up the kick from. moves closer to the ball if it would be outside the field
+int prekick_point(struct RoboAI *ai, double *px, double *py)
+{
+ double ux,uy,off;
+
+ if (!behind_dir(ai,&ux,&uy)) return 0;
+ off=prekick_alignment_offset;
+ while (off>MIN_OFFSET)
+ {
+  *px=ai->st.ball->cx+off*ux;
+  *py=ai->st.ball->cy+off*uy;
+  if (*px>=FIELD_MARGIN&&*px<=FIELD_W-FIELD_MARGIN&&*py>=FIELD_MARGIN&&*py<=FIELD_H-FIELD_MARGIN) return 1;
+  off-=10.0;
+ }
+ *px=ai->st.ball->cx+MIN_OFFSET*ux;		// ball is right against a wall
+ *py=ai->st.ball->cy+MIN_OFFSET*uy;
+ clamp_to_field(px,py);
+ return 1;
+}
+
+static double dist_to_segment(double bx, double by, double x1, double y1, double x2, double y2)
+{
+ double vx,vy,t,L2;
+
+ vx=x2-x1;
+ vy=y2-y1;
+ L2=vx*vx+vy*vy;
+ if (L2<1e-6) return dist(bx,by,x1,y1);
+ t=((bx-x1)*vx+(by-y1)*vy)/L2;
+ if (t<0) t=0;
+ if (t>1) t=1;
+ return dist(bx,by,x1+t*vx,y1+t*vy);
+}
+
+/*
+ Picks where to drive to get behind the ball. If the straight line to the
+ kick spot goes through the ball we go to a point beside the ball first.
+ returns 1 = going to the spot, 2 = going around the ball, 0 = can't see
+*/
+int approach_target(struct RoboAI *ai, double *tx, double *ty)
+{
+ double px,py,ux,uy,nx,ny,side,wx,wy,clear;
+ double bx,by,sx,sy;
+
+ if (ai->st.self==NULL||!prekick_point(ai,&px,&py)||!behind_dir(ai,&ux,&uy)) return 0;
+ bx=ai->st.ball->cx;
+ by=ai->st.ball->cy;
+ sx=ai->st.self->cx;
+ sy=ai->st.self->cy;
+
+ clear=CLEAR_R;
+ if (clear>0.8*dist(bx,by,px,py)) clear=0.8*dist(bx,by,px,py);	// spot can be close to the ball near walls
+
+ if (dist_to_segment(bx,by,sx,sy,px,py)>=clear)
+ {
+  *tx=px;
+  *ty=py;
+  return 1;
+ }
+
+ // go around on whichever side we're already on
+ nx=-uy;
+ ny=ux;
+ if ((sx-bx)*nx+(sy-by)*ny>=0) side=1.0;
+ else side=-1.0;
+ wx=bx+side*1.5*CLEAR_R*nx+0.2*CLEAR_R*ux;
+ wy=by+side*1.5*CLEAR_R*ny+0.2*CLEAR_R*uy;
+ if (wx<FIELD_MARGIN||wx>FIELD_W-FIELD_MARGIN||wy<FIELD_MARGIN||wy>FIELD_H-FIELD_MARGIN)
+ {
+  side=-side;		// wall on that side, use the other one
+  wx=bx+side*1.5*CLEAR_R*nx+0.2*CLEAR_R*ux;
+  wy=by+side*1.5*CLEAR_R*ny+0.2*CLEAR_R*uy;
+ }
+ clamp_to_field(&wx,&wy);
+
+ if (dist_to_segment(bx,by,sx,sy,wx,wy)<0.8*CLEAR_R)
+ {
+  // we're right in front of the ball, move sideways first
+  wx=sx+side*1.5*CLEAR_R*nx;
+  wy=sy+side*1.5*CLEAR_R*ny;
+  clamp_to_field(&wx,&wy);
+ }
+ *tx=wx;
+ *ty=wy;
+ return 2;
+}
 
 int in_prekick_position(struct RoboAI *ai)
 {
- return 0;   // TODO
+ double px,py;
+
+ if (ai->st.self==NULL||!prekick_point(ai,&px,&py)) return 0;
+ return dist(ai->st.self->cx,ai->st.self->cy,px,py)<prekick_position_tolerance;
 }
 
 int is_goal(struct RoboAI *ai)
 {
- return 0;   // TODO
+ if (ai->st.ball==NULL) return 0;
+ if (ai->st.side==0) return ai->st.ball->cx>FIELD_W-GOAL_LINE_MARGIN;
+ return ai->st.ball->cx<GOAL_LINE_MARGIN;
 }
 
-/* ---------------- Quick movement test using CHASE mode (states 201-202) ----------------
-   Run with mode 2 to test move_to/rotate/kick on the real field.
-   201: drive to the ball. 202: push-kick, then back to 201. */
-#define BALL_REACH 70.0   // Pixels from our centre to the ball when it sits in the tongs: measure this!
+/*
+ Get behind the ball and kick it at the goal. Used by penalty (base=100)
+ and chase (base=200).
+  base+1 : drive to the spot behind the ball
+  base+2 : turn to face the goal
+  base+3 : creep up to the ball
+  base+4 : kick
+ returns 1 when the kick is done
+*/
+int approach_and_kick(struct RoboAI *ai, int base)
+{
+ static double best_bd=1e9;	// closest we got to the ball while creeping
+ static int stuck=0;		// frames without getting closer
+ int step,how;
+ double tx,ty,gx,gy,hx,hy,ang,err,corr,bd,lx,ly,m,along,ax,ay;
 
+ step=ai->st.state-base;
+
+ if (step==4)
+ {
+  if (ai->st.self!=NULL&&get_heading(ai,&hx,&hy))
+  {
+   ax=ai->st.self->cx+hx*BALL_REACH;
+   ay=ai->st.self->cy+hy*BALL_REACH;
+   if (ax<WALL_STOP||ax>FIELD_W-WALL_STOP||ay<WALL_STOP||ay>FIELD_H-WALL_STOP)
+   {
+    kick(ai,0);		// too close to the wall, stop the kick
+    fprintf(stderr,"kick stopped (wall)\n");
+    return 1;
+   }
+  }
+  if (kick(ai,KICK_POWER))
+  {
+   fprintf(stderr,"kick done, state=%d\n",ai->st.state);
+   return 1;
+  }
+  return 0;
+ }
+
+ how=approach_target(ai,&tx,&ty);
+ if (how==0||ai->st.ball==NULL)
+ {
+  stop(ai);		// lost the ball or the bot
+  return 0;
+ }
+ goal_position(ai,&gx,&gy);
+ bd=dist(ai->st.self->cx,ai->st.self->cy,ai->st.ball->cx,ai->st.ball->cy);
+
+ ai->DPhead=addLine(ai->DPhead,(int)ai->st.ball->cx,(int)ai->st.ball->cy,(int)gx,(int)gy,0,255,255);	// ball to goal (cyan)
+ fprintf(stderr,"state=%d target=%d to_target=%.0f ball_dist=%.0f\n",ai->st.state,how,dist(ai->st.self->cx,ai->st.self->cy,tx,ty),bd);
+
+ if (step==1)
+ {
+  if (in_prekick_position(ai))
+  {
+   stop(ai);
+   ai->st.state=base+2;
+  }
+  else move_to(ai,tx,ty);
+ }
+ else if (step==2)
+ {
+  if (!in_prekick_position(ai)&&dist(ai->st.self->cx,ai->st.self->cy,tx,ty)>2.0*prekick_position_tolerance)
+   ai->st.state=base+1;		// ball moved or we got pushed
+  else if (set_heading(ai,gx-ai->st.ball->cx,gy-ai->st.ball->cy))
+  {
+   best_bd=1e9;
+   stuck=0;
+   ai->st.state=base+3;
+  }
+ }
+ else if (step==3)
+ {
+  // direction from ball to goal
+  lx=gx-ai->st.ball->cx;
+  ly=gy-ai->st.ball->cy;
+  m=sqrt(lx*lx+ly*ly);
+  lx/=m;
+  ly/=m;
+  along=(ai->st.self->cx-ai->st.ball->cx)*lx+(ai->st.self->cy-ai->st.ball->cy)*ly;	// < 0 means we're behind the ball
+
+  if (!get_heading(ai,&hx,&hy))
+  {
+   stop(ai);
+   return 0;
+  }
+  err=signed_angle(hx,hy,lx,ly);
+
+  if (along>-0.5*BALL_REACH||bd>prekick_alignment_offset+2.0*prekick_position_tolerance)
+  {
+   stop(ai);		// not behind the ball anymore, start again
+   ai->st.state=base+1;
+   return 0;
+  }
+  if (fabs(err)>3.0*prekick_angle_tolerance*M_PI/180.0)
+  {
+   stop(ai);		// too far off, turn again
+   ai->st.state=base+2;
+   return 0;
+  }
+
+  if (bd<best_bd-3.0)
+  {
+   best_bd=bd;
+   stuck=0;
+  }
+  else stuck++;		// not getting closer, probably pushing the ball
+
+  if (bd<BALL_REACH||stuck>=PUSH_FRAMES)
+  {
+   stop(ai);
+   ai->st.state=base+4;
+   return 0;
+  }
+
+  // steer towards a point on the ball-goal line a bit ahead of us
+  ax=ai->st.ball->cx+(along+LOOKAHEAD)*lx;
+  ay=ai->st.ball->cy+(along+LOOKAHEAD)*ly;
+  if (!angle_to(ai,ax,ay,&ang))
+  {
+   stop(ai);
+   return 0;
+  }
+  corr=STEER_GAIN*ang*TURN_SIGN;
+  if (corr>CREEP_POWER) corr=CREEP_POWER;
+  if (corr<-CREEP_POWER) corr=-CREEP_POWER;
+  BT_turn(LEFT_MOTOR,clamp_power(CREEP_POWER+corr),RIGHT_MOTOR,clamp_power(CREEP_POWER-corr));
+  cmd_dir=1;
+ }
+ return 0;
+}
+
+// chase: 201-204, go back to 201 after every kick
 void chase_test(struct RoboAI *ai)
 {
- double ang;
-
- if (ai->st.self == NULL || ai->st.ball == NULL)   // Lost track of something: stop, don't crash
- {
-  stop(ai);
-  return;
- }
-
- if (ai->st.state == 201)
- {
-  if (dist(ai->st.self->cx, ai->st.self->cy, ai->st.ball->cx, ai->st.ball->cy) < BALL_REACH
-      && angle_to(ai, ai->st.ball->cx, ai->st.ball->cy, &ang) && fabs(ang) < 3 * ANGLE_TOL)
-   ai->st.state = 202;
-  else
-   move_to(ai, ai->st.ball->cx, ai->st.ball->cy);
- }
- else if (ai->st.state == 202)
- {
-  if (kick(ai, KICK_POWER))
-   ai->st.state = 201;
- }
+ if (approach_and_kick(ai,200)) ai->st.state=201;
 }
 
-/* ---------------- Transition functions ---------------- */
+// penalty: 101-104, then 105 = done
+void update_state_penalty(struct RoboAI *ai)
+{
+ if (ai->st.state==105) return;
+ if (approach_and_kick(ai,100)) ai->st.state=105;
+}
 
 void update_state(struct RoboAI *ai)
 {
- int state = ai->st.state;
+ int state=ai->st.state;
 
- if (state < 100)
-  return; // Soccer mode: not yet
- else if (state < 200)
-  update_state_penalty(ai);
- else if (state < 300)
-  chase_test(ai);
-}
+ ai->DPhead=clearDP(ai->DPhead);
 
-void update_state_penalty(struct RoboAI *ai)
-{
- int state = ai->st.state;
-
- if (state == 101 && in_prekick_position(ai))
-  ai->st.state = 102;
- else if (state == 102 && is_goal(ai))
-  ai->st.state = 103;
+ if (state<100) return;		// TODO soccer mode
+ else if (state<200) update_state_penalty(ai);
+ else if (state<300) chase_test(ai);
 }

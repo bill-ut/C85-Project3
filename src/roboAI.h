@@ -151,28 +151,33 @@ struct displayList *clearDP(struct displayList *head);
    playing functionality below.
 *****************************************************************************/
 
-/* Transition functions */
+// state machine
 void update_state(struct RoboAI *ai);
 void update_state_penalty(struct RoboAI *ai);
 void chase_test(struct RoboAI *ai);
 
-/* Helpers */
+// math / heading helpers
 double dist(double x1, double y1, double x2, double y2);
 double signed_angle(double ax, double ay, double bx, double by);
+void heading_init(double x, double y);
 int get_heading(struct RoboAI *ai, double *hx, double *hy);
 int angle_to(struct RoboAI *ai, double tx, double ty, double *ang);
 
-/* Low level instructions (call once per frame, never block) */
+// basic movement (non-blocking, call every frame)
 void stop(struct RoboAI *ai);
 void move(struct RoboAI *ai, double power);
 int rotate(struct RoboAI *ai, double angle);
 int kick(struct RoboAI *ai, double power);
 
-/* High level instructions (return 1 when done) */
+// these return 1 when done
 int set_heading(struct RoboAI *ai, double dir_x, double dir_y);
 int move_to(struct RoboAI *ai, double target_x, double target_y);
 
-/* Robot state checks */
+// ball / goal
+void goal_position(struct RoboAI *ai, double *gx, double *gy);
+int prekick_point(struct RoboAI *ai, double *px, double *py);
+int approach_target(struct RoboAI *ai, double *tx, double *ty);
+int approach_and_kick(struct RoboAI *ai, int base);
 int in_prekick_position(struct RoboAI *ai);
 int is_goal(struct RoboAI *ai);
 
