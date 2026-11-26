@@ -796,15 +796,17 @@ void AI_main(struct RoboAI *ai, struct blob *blobs, void *state)
  there.
 **********************************************************************************/
 
+/* Start of MOVEMENT CONSTANTS */
+/***************************** */
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
 
 // Penalty / kick parameters
-double prekick_alignment_offset=200;	// distance behind the ball (pixels) where we line up
-double prekick_position_tolerance=25;	// how close to that spot counts as being there
-double prekick_angle_tolerance=8;	// degrees
+#define PREKICK_ALIGNMENT_DISTANCE 200;	// distance behind the ball (pixels) where we line up
+#define PREKICK_POSITION_TOLERANCE 25;	// how close to that spot counts as being there
+#define PREKICK_ANGLE_TOLERANCE 8;	// degrees
 
 // Movement constants (tuned in the lab)
 #define TURN_SIGN -1		// flip this if the bot turns away from the target
@@ -819,7 +821,21 @@ double prekick_angle_tolerance=8;	// degrees
 #define KICK_POWER 80
 #define KICK_FRAMES 6
 
-static int cmd_dir=0;		// 1 = driving forward, -1 = backward, 0 = turning/stopped
+/*************************** */
+/* End of MOVEMENT CONSTANTS */
+
+static int cmd_dir=0;		// 1 = driving forward, -1 = backward, 0 = turning/stopped\
+
+/*
+ Heading tracking.
+ sdx,sdy comes from the blob shape every frame, so it can point backwards.
+ We keep the last heading and flip the new one if it disagrees. When we
+ are driving we use the motion vector instead since that one is reliable.
+*/
+static double last_x=0, last_y=0;
+
+/* Start of MOVEMENT FUNCTIONS */
+/***************************** */
 
 static char clamp_power(double p)
 {
@@ -838,14 +854,6 @@ double signed_angle(double ax, double ay, double bx, double by)
 {
  return atan2(ax*by-ay*bx,ax*bx+ay*by);
 }
-
-/*
- Heading tracking.
- sdx,sdy comes from the blob shape every frame, so it can point backwards.
- We keep the last heading and flip the new one if it disagrees. When we
- are driving we use the motion vector instead since that one is reliable.
-*/
-static double last_x=0, last_y=0;
 
 void heading_init(double x, double y)
 {
@@ -1038,6 +1046,12 @@ int move_to(struct RoboAI *ai, double target_x, double target_y)
  return 0;
 }
 
+/***************************** */
+/* End of MOVEMENT FUNCTIONS   */
+/***************************** */
+/* Start of GAMEPLAY CONSTANTS */
+/***************************** */
+
 /*
  Field / ball geometry
 */
@@ -1052,6 +1066,14 @@ int move_to(struct RoboAI *ai, double target_x, double target_y)
 #define CREEP_POWER 15
 #define LOOKAHEAD 60.0
 #define PUSH_FRAMES 10
+
+#define POSSESSION_TOLERANCE -1
+#define EDGE_TOLERANCE -1
+#define CENTER_RANGE -1
+#define DEFENSE_ALIGN_TOLERANCE -1
+
+/*************************** */
+/* End of GAMEPLAY CONSTANTS */
 
 static void clamp_to_field(double *x, double *y)
 {
@@ -1319,6 +1341,82 @@ int approach_and_kick(struct RoboAI *ai, int base)
  return 0;
 }
 
+/*********************
+ STATE CHECK FUNCTIONS
+ *********************/
+
+int check_possession(struct RoboAI *ai) {
+  if (ai->st.ball == NULL || ai->st.self == NULL || ai->st.opp == NULL) return -1;
+  double d_self_to_ball = dist(ai->st.self->cx,ai->st.self->cy,ai->st.ball->cx,ai->st.ball->cy);
+  double d_opp_to_ball = dist(ai->st.opp->cx,ai->st.opp->cy,ai->st.ball->cx,ai->st.ball->cy);
+
+  if (d_self_to_ball < POSSESSION_TOLERANCE) // maybe add case where everyones ontop of each other (force a reset)
+    return 1;
+  if (d_opp_to_ball < POSSESSION_TOLERANCE)
+    return 2;
+
+  return 0;
+
+}
+
+int is_ball_near_edge(struct RoboAI *ai) {
+  if (ai->st.ball == NULL) {
+    return -1;
+  }
+
+  double d1 = fabs(ai->st.ball->cx, FIELD_WIDTH);
+  double d2 = ai->st.ball->cx;
+  double d3 = fabs(ai->st.ball->cy, FIELD_HEIGHT);
+  double d4 = ai->st.ball->cy;
+
+  return (fmin(d1, fmin(d2, fmin(d3, d4))) < EDGE_TOLERANCE);
+}
+
+int opponent_position(struct RoboAI *ai) {
+  if (ai->st.opp == NULL) return -1;
+
+  if (ai->st.opp->cy + CENTER_RANGE < FIELD_H/2.0)
+    return 2;
+  if (ai->st.opp->cy > FIELD_H/2.0 + CENTER_RANGE)
+    return 1;
+  return 0;
+}
+
+int ball_position(struct RoboAI *ai) {
+  if (ai->st.ball == NULL) return -1;
+
+  if (ai->st.ball->cy + CENTER_RANGE < FIELD_H/2.0)
+    return 2;
+  if (ai->st.ball->cy > FIELD_H/2.0 + CENTER_RANGE)
+    return 1;
+  return 0;
+}
+
+int in_defense_position(struct RobotAI *ai) {
+  // get straight line from ball or opp to goal,
+  if (ai->st.ball == NULL && ai->st.opp == NULL) return -1;
+  struct blob *ref = (ai->st.ball == NULL) ? ai->st.opp : ai->st.ball;
+  double gx, gy;
+  goal_position(ai, &gx, &gy);
+
+  double sgx, sgy;
+  double ogx, ogy;
+
+  sgx = ai->st.self->cx - gx;
+  sgy = ai->st.self->cy - gy;
+  ogx = ai->st.ref->cx - gx;
+  ogy = ai->st.ref->cy - gy;
+
+  double norm_sg = sqrt(sgx*sgx + sgy*sgy);
+  double norm_og = sqrt(ogx*ogx + ogy*ogy);
+
+  sgy /= norm_sg; sgx /= norm_sg;
+  ogx /= norm_og; ogy /= norm_og;
+
+  double theta = sgx*ogx + sgy*ogy;
+  return theta < DEFENSE_ALIGN_TOLERANCE;
+}
+
 // chase: 201-204, go back to 201 after every kick
 void chase_test(struct RoboAI *ai)
 {
@@ -1332,13 +1430,117 @@ void update_state_penalty(struct RoboAI *ai)
  if (approach_and_kick(ai,100)) ai->st.state=105;
 }
 
+void update_state_soccer(struct RoboAI *ai) {
+ int in_prekick_position_b = in_prekick_position(ai);
+ int is_goal_b = is_goal(ai);
+ int possession_b = ((int x = check_possession(ai)) == -1) ? possession_b : x; // keep last known possession
+ int is_ball_near_edge_b = is_ball_near_edge(ai);
+ int opponent_position_b = opponent_position(ai); // 1 if left of goal, 0 if center, 2 if right of goal
+ int ball_position_b == ball_position(ai);
+ int in_defense_position_b = in_defense_position(ai);
+
+ if (is_ball_near_edge_b == -1 || opponent_position_b == -1 || ball_position_b == -1 || in_defense_position_b == -1) {
+  ai->st.state = 1; // reset
+  return;
+ }
+
+ reevaluate:
+ switch (ai->st.state) {
+  case 1: // initial state
+   if (possession_b == 2) {
+    ai->st.state = 2; // initial state -> defense
+   } else {
+    ai->st.state = 50; // initial state -> score attempt
+   }
+   goto reevaluate;
+
+  case 2: // defense
+   if (in_defense_position_b && possession_b = 2) {
+    // creep closer to opponent
+    ai->st.state = 2; // defense <->
+   } else if (possession_b = 2) {
+    // move to defense position
+    ai->st.state = 2; // defense <->
+   } else {
+    ai->st.state = 50; // defense -> score attempt
+    goto reevaluate;
+   }
+   break;
+
+  case 50: // score attempt
+   if (possession_b == 0) { // neither
+    // get possession
+    ai->st.state = 50; // attempt <->
+   } else if (possession_b == 1) { // self
+    if (is_ball_near_edge_b) {
+     ai->st.state = 51; // score attempt -> score edge
+    } else if (opponent_position_b == ball_position_b) {
+     ai->st.state = 53; // score attempt -> score cross
+    } else if (opponent_position_b == 0) {
+     ai->st.state = 53; // score attempt -> score cross
+    } else {
+     ai->st.state = 52; // score attempt -> score center
+    }
+    goto reevaluate;
+   } else { // opp
+    ai->st.state = 2; // score attempt -> defense
+    goto reevaluate;
+   }
+   break;
+
+  case 51: // score edge
+   if (possession_b == 0) {
+    ai->st.state = 50; // score edge -> score attempt
+    goto reevaluate;
+   } else if (possession_b == 1) {
+    // attempt to score
+    ai->st.state = 1; // score edge -> initial state  (CHANGE MAYBE)
+   } else {
+    ai->st.state = 2 // score edge -> defense
+    goto reevaluate;
+   }
+   break;
+
+  case 52: // score center
+   if (possession_b == 0) {
+    ai->st.state = 50; // score edge -> score attempt
+    goto reevaluate;
+   } else if (possession_b == 1) {
+    // attempt to score
+    ai->st.state = 1; // score edge -> initial state  (CHANGE MAYBE)
+   } else {
+    ai->st.state = 2 // score edge -> defense
+    goto reevaluate;
+   }
+   break;
+
+  case 53: // score cross
+   if (possession_b == 0) {
+    ai->st.state = 50; // score edge -> score attempt
+    goto reevaluate;
+   } else if (possession_b == 1) {
+    // attempt to scored
+    ai->st.state = 1; // score edge -> initial state  (CHANGE MAYBE)
+   } else {
+    ai->st.state = 2 // score edge -> defense
+    goto reevaluate;
+   }
+
+  default:
+   at->st.state = 1; // return to initial state
+   goto reevaluate;
+ }
+
+ return;
+}
+
 void update_state(struct RoboAI *ai)
 {
  int state=ai->st.state;
 
  ai->DPhead=clearDP(ai->DPhead);
 
- if (state<100) return;		// TODO soccer mode
+ if (state<100) update_state_soccer(ai);		// TODO soccer mode
  else if (state<200) update_state_penalty(ai);
  else if (state<300) chase_test(ai);
 }

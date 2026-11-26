@@ -181,4 +181,14 @@ int approach_and_kick(struct RoboAI *ai, int base);
 int in_prekick_position(struct RoboAI *ai);
 int is_goal(struct RoboAI *ai);
 
+// transition checks
+int in_prekick_position(struct RoboAI *ai);
+int is_goal(struct RoboAI *ai);
+int check_possession(struct RoboAI *ai); // 1 if self in possession, 2 if opponent, 0 otherwise (neither or unknown)
+int is_ball_near_edge(struct RoboAI *ai);
+int opponent_position(struct RoboAI *ai); // 1 if above goal, 0 if center, 2 if below goal
+int ball_position(struct RoboAI *ai); // ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+int in_defense_position(struct RobotAI *ai); // 1 iff between opponent and own goal
+
+
 #endif
