@@ -713,7 +713,7 @@ void AI_main(struct RoboAI *ai, struct blob *blobs, void *state)
   if ((ai->st.state%100)!=0)	  // The id_bot() routine will change the AI state to initial state + 1
   {				                 // if robot identification is successful.
       
-   if (ai->st.self->cx>=512) ai->st.side=1; else ai->st.side=0;         // This sets the side the bot thinks as its own side 0->left, 1->right
+   if (ai->st.self->cx>=sx/2) ai->st.side=1; else ai->st.side=0;         // This sets the side the bot thinks as its own side 0->left, 1->right
    BT_all_stop(0);
    
    fprintf(stderr,"Self-ID complete. Current position: (%f,%f), current heading: [%f, %f], blob direction=[%f, %f], AI state=%d\n",ai->st.self->cx,ai->st.self->cy,ai->st.smx,ai->st.smy,ai->st.sdx,ai->st.sdy,ai->st.state);
@@ -733,6 +733,8 @@ void AI_main(struct RoboAI *ai, struct blob *blobs, void *state)
        }
        old_dx=ai->st.sdx;
        old_dy=ai->st.sdy;
+       heading_init(ai->st.sdx,ai->st.sdy);	// start heading tracker from the corrected direction
+       kicker_init();				// remember where the kicker is resting
    }
   
    if (ai->st.opp!=NULL)
@@ -774,9 +776,11 @@ void AI_main(struct RoboAI *ai, struct blob *blobs, void *state)
    the bot is supposed to be doing.
   *****************************************************************************/
 //  fprintf(stderr,"Just trackin'!\n");	// bot, opponent, and ball.
-//  track_agents(ai,blobs);		// Currently, does nothing but endlessly track
+ track_agents(ai,blobs);		// Currently, does nothing but endlessly track
+ update_state(ai);
  }
 
+ return;
 }
 
 /**********************************************************************************
@@ -793,4 +797,1129 @@ void AI_main(struct RoboAI *ai, struct blob *blobs, void *state)
  there.
 **********************************************************************************/
 
+#include <time.h>
 
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+#define DEG (M_PI/180.0)
+
+// Penalty / kick parameters
+double prekick_alignment_offset=200;	// distance behind the ball (pixels) where we line up
+double prekick_position_tolerance=25;	// how close to that spot counts as being there
+double prekick_angle_tolerance=8;	// degrees
+
+// Movement (tuned in the lab)
+#define TURN_SIGN -1		// flip this if the bot turns away from the target
+#define DRIVE_POWER 100		// full speed, getting to the ball first matters
+#define MIN_DRIVE_POWER 25	// slowest we go when we're almost at the target
+#define SLOW_DIST 250.0		// start slowing down this far from the target
+#define SPIN_POWER_MAX 38
+#define SPIN_FULL_ANGLE (120.0*DEG)	// turn at full spin power when this far off or more
+#define SPIN_POWER_MIN 10	// below this the motors stall
+#define ANGLE_TOL (6.0*DEG)
+#define TURN_FIRST_ANGLE (35.0*DEG)	// if the target is more off than this, turn in place first
+#define ARRIVE_TOL 18.0
+
+// Steering PID on the heading error
+#define STEER_KP 25.0		// turns toward the target
+#define STEER_KI 15.0		// cancels a steady drift (one motor stronger)
+#define STEER_KD 1.0		// damps wobble
+#define STEER_I_MAX 0.6
+
+// Kicker (motor on port C). Starts at rest, kicks by turning counter clockwise.
+#define KICKER_PORT MOTOR_C
+#define KICKER_PORT_NO 2	// port number for reading the motor count (A=0 B=1 C=2 D=3)
+#define KICKER_DIR -1		// -1 = counter clockwise, flip to 1 if it swings the wrong way
+#define KICKER_DEG 60		// how far it swings, keep it under the physical limit
+#define KICK_POWER 100
+#define KICKER_RETURN_POWER 30
+#define KICK_OUT_MS 300		// time for the swing before bringing it back
+#define KICK_BACK_MS 500	// time for it to get back to rest
+
+// Field
+// the field is the whole camera image (1280x720 in the lab). sx,sy come from imageCapture
+static double field_w(void) { return (double)sx; }
+static double field_h(void) { return (double)sy; }
+#define FIELD_W field_w()
+#define FIELD_H field_h()
+#define FIELD_MARGIN 70.0	// keep the bot centre this far from the walls
+#define GOAL_LINE_MARGIN 40.0
+
+// Approach and kick
+#define BALL_REACH 100.0	// bot centre to ball when the ball is in the tongs
+#define CLEAR_R 90.0		// how far to stay from the ball when going around it
+#define MIN_OFFSET (BALL_REACH+20.0)
+#define CREEP_POWER 15		// keep this low near the ball, faster misses it near walls
+#define CREEP_FAST 40		// creep speed while the ball is still far
+#define CREEP_SLOW_DIST 50.0	// go down to CREEP_POWER this far before the ball is in the tongs
+#define LOOKAHEAD 60.0
+#define KICK_ANGLE_TOL 8.0	// degrees, keep it above ANGLE_TOL
+#define PUSH_FRAMES 10
+#define AIM_TRIM_DEG 0.0	// fixes a consistent miss: + turns every shot clockwise on screen
+
+// Soccer
+#define POSSESSION_TOLERANCE 150.0	// this close to the ball counts as us having it
+#define OPP_POSSESSION_TOLERANCE 110.0	// the opponent only has it when the ball is this close to them (about at their front)
+#define EDGE_TOLERANCE 120.0		// ball this close to a wall counts as near the edge
+#define CENTER_RANGE 80.0		// within this of the middle (up/down) counts as centre
+#define DEFENSE_ALIGN_TOLERANCE 0.97	// cos of the angle, about 14 degrees
+#define DEFENSE_DIST 220.0		// where we wait in front of our goal
+#define GOAL_AREA 110.0			// never go closer than this to our own goal line
+#define OPP_GAP 180.0			// when creeping in on defense, stay this far from the ball
+#define OPP_CLEAR 120.0			// opponent this close and in front of us = back off
+#define AVOID_R 170.0			// keep our path this far from the opponent
+#define REVERSE_POWER 20
+#define GOAL_AIM_OFFSET 60.0		// aim this far above/below the goal centre
+
+// Dribbling (soccer only, penalty can't carry the ball)
+#define DRIBBLE_POWER 40		// speed while carrying the ball, too fast and it rolls out of the tongs
+#define TONGS_DIST (BALL_REACH+30.0)	// ball this close and in front of us = it's in the tongs
+#define TONGS_ANGLE (30.0*DEG)
+#define DRIBBLE_START_ANGLE (90.0*DEG)	// only start carrying if we're facing the goal side
+#define SHOOT_DIST 300.0		// carry the ball until it's this close to the goal, then shoot
+#define DRIBBLE_MAX 150		// frames (about 5 s), don't hog the ball
+
+static int cmd_dir=0;		// 1 = driving forward, -1 = backward, 0 = turning/stopped
+static double aim_offset_y=0;	// only soccer changes this
+
+/*
+ Small helpers
+*/
+static double clamp(double v, double lo, double hi)
+{
+ if (v<lo) return lo;
+ if (v>hi) return hi;
+ return v;
+}
+
+static char clamp_power(double p)
+{
+ return (char)clamp(p,-100,100);
+}
+
+double dist(double x1, double y1, double x2, double y2)
+{
+ return sqrt((x2-x1)*(x2-x1)+(y2-y1)*(y2-y1));
+}
+
+// angle from vector a to vector b in radians (-pi..pi), positive is clockwise on screen
+double signed_angle(double ax, double ay, double bx, double by)
+{
+ return atan2(ax*by-ay*bx,ax*bx+ay*by);
+}
+
+// makes (x,y) length 1. returns 0 if it's too short
+static int unit(double *x, double *y)
+{
+ double m=sqrt((*x)*(*x)+(*y)*(*y));
+ if (m<1e-6) return 0;
+ *x/=m;
+ *y/=m;
+ return 1;
+}
+
+static int in_field(double x, double y)
+{
+ return x>=FIELD_MARGIN&&x<=FIELD_W-FIELD_MARGIN&&y>=FIELD_MARGIN&&y<=FIELD_H-FIELD_MARGIN;
+}
+
+static void clamp_to_field(double *x, double *y)
+{
+ *x=clamp(*x,FIELD_MARGIN,FIELD_W-FIELD_MARGIN);
+ *y=clamp(*y,FIELD_MARGIN,FIELD_H-FIELD_MARGIN);
+}
+
+static double dist_to_segment(double px, double py, double x1, double y1, double x2, double y2)
+{
+ double vx=x2-x1, vy=y2-y1, L2=vx*vx+vy*vy, t;
+
+ if (L2<1e-6) return dist(px,py,x1,y1);
+ t=clamp(((px-x1)*vx+(py-y1)*vy)/L2,0,1);
+ return dist(px,py,x1+t*vx,y1+t*vy);
+}
+
+static double now_ms(void)
+{
+ struct timespec t;
+ clock_gettime(CLOCK_MONOTONIC,&t);
+ return t.tv_sec*1000.0+t.tv_nsec/1000000.0;
+}
+
+/*
+ Heading tracking.
+ sdx,sdy comes from the blob shape every frame, so it can point backwards.
+ We keep the last heading and flip the new one if it disagrees. When we
+ are driving we use the motion vector instead since that one is reliable.
+*/
+static double last_x=0, last_y=0;
+
+void heading_init(double x, double y)
+{
+ if (!unit(&x,&y)) x=y=0;
+ last_x=x;
+ last_y=y;
+}
+
+int get_heading(struct RoboAI *ai, double *hx, double *hy)
+{
+ double dx=ai->st.sdx, dy=ai->st.sdy, rx, ry;
+ int moving=(ai->st.smx!=0||ai->st.smy!=0);
+
+ if (ai->st.self==NULL||!unit(&dx,&dy)) return 0;
+
+ if (last_x==0&&last_y==0)		// not set yet, use the motion vector if there is one
+ {
+  last_x=moving?ai->st.smx:dx;
+  last_y=moving?ai->st.smy:dy;
+ }
+
+ if (cmd_dir!=0&&moving)
+ {
+  rx=cmd_dir*ai->st.smx;
+  ry=cmd_dir*ai->st.smy;
+ }
+ else
+ {
+  rx=last_x;
+  ry=last_y;
+ }
+
+ if (dx*rx+dy*ry<0)
+ {
+  dx=-dx;
+  dy=-dy;
+ }
+ *hx=last_x=dx;
+ *hy=last_y=dy;
+ return 1;
+}
+
+int angle_to(struct RoboAI *ai, double tx, double ty, double *ang)
+{
+ double hx,hy;
+ if (!get_heading(ai,&hx,&hy)) return 0;
+ *ang=signed_angle(hx,hy,tx-ai->st.self->cx,ty-ai->st.self->cy);
+ return 1;
+}
+
+/*
+ Steering PID. P turns toward the target, I cancels a steady drift,
+ D damps wobble. Returns the left/right power difference.
+*/
+static int pid_on=0;		// 1 while we're driving and steering
+static double pid_i=0, pid_prev=0, pid_time=0;
+
+static double steer_pid(double ang)
+{
+ double now=now_ms(), dt=0, d=0;
+
+ if (!pid_on||now-pid_time>300)	// just started driving (or paused): start fresh
+ {
+  pid_i=0;
+  pid_prev=ang;
+ }
+ else dt=(now-pid_time)/1000.0;
+
+ pid_i=clamp(pid_i+ang*dt,-STEER_I_MAX,STEER_I_MAX);
+ if (dt>0) d=(ang-pid_prev)/dt;
+ pid_prev=ang;
+ pid_time=now;
+ pid_on=1;
+ return STEER_KP*ang+STEER_KI*pid_i+STEER_KD*d;
+}
+
+/*
+ Low level movement. These are called once per frame and return right
+ away (AI_main can't block).
+*/
+void stop(struct RoboAI *ai)
+{
+ BT_motor_port_stop(LEFT_MOTOR|RIGHT_MOTOR,1);	// only the wheels, leave the kicker alone
+ cmd_dir=0;
+ pid_on=0;
+}
+
+void move(struct RoboAI *ai, double power)
+{
+ BT_drive(LEFT_MOTOR,RIGHT_MOTOR,clamp_power(power));
+ cmd_dir=(power>0)-(power<0);
+}
+
+// drive forward at 'base' power, steering by the heading error 'ang'
+static void drive_steer(double base, double ang)
+{
+ double corr=clamp(steer_pid(ang)*TURN_SIGN,-base,base);
+ BT_turn(LEFT_MOTOR,clamp_power(base+corr),RIGHT_MOTOR,clamp_power(base-corr));
+ cmd_dir=1;
+}
+
+// turn in place, angle is how much we still need to turn. returns 1 when close enough
+int rotate(struct RoboAI *ai, double angle)
+{
+ double p;
+
+ if (fabs(angle)<ANGLE_TOL)
+ {
+  stop(ai);
+  return 1;
+ }
+ p=SPIN_POWER_MIN+(SPIN_POWER_MAX-SPIN_POWER_MIN)*fmin(fabs(angle)/SPIN_FULL_ANGLE,1.0);	// slow down near the target
+ if (angle*TURN_SIGN<0) p=-p;
+ BT_turn(LEFT_MOTOR,clamp_power(p),RIGHT_MOTOR,clamp_power(-p));
+ cmd_dir=0;
+ pid_on=0;
+ return 0;
+}
+
+int set_heading(struct RoboAI *ai, double dir_x, double dir_y)
+{
+ double hx,hy;
+
+ if (!get_heading(ai,&hx,&hy))
+ {
+  stop(ai);
+  return 0;
+ }
+ return rotate(ai,signed_angle(hx,hy,dir_x,dir_y));
+}
+
+// drive to (tx,ty). returns 1 when we get there
+int move_to(struct RoboAI *ai, double tx, double ty)
+{
+ double ang,d,hx,hy;
+
+ if (ai->st.self==NULL)
+ {
+  stop(ai);
+  return 0;
+ }
+
+ ai->DPhead=addCross(ai->DPhead,(int)tx,(int)ty,10,255,0,0);		// target (red)
+ if (get_heading(ai,&hx,&hy))
+  ai->DPhead=addVector(ai->DPhead,(int)ai->st.self->cx,(int)ai->st.self->cy,hx,hy,80,0,255,0);	// heading (green)
+
+ d=dist(ai->st.self->cx,ai->st.self->cy,tx,ty);
+ if (d<ARRIVE_TOL)
+ {
+  stop(ai);
+  return 1;
+ }
+ if (!angle_to(ai,tx,ty,&ang))
+ {
+  stop(ai);
+  return 0;
+ }
+ if (fabs(ang)>TURN_FIRST_ANGLE) rotate(ai,ang);
+ else drive_steer(fmax(MIN_DRIVE_POWER,DRIVE_POWER*fmin(d/SLOW_DIST,1.0)),ang);	// full speed, slowing down near the target
+ return 0;
+}
+
+/*
+ Kicker.
+ The API can only run motors for a time, so we send the EV3 commands
+ directly: one turns a motor a set number of degrees and then holds it, the
+ other reads the motor's rotation count. Same message format as btcomm.c.
+*/
+extern int *socket_id;
+extern int message_id_counter;
+
+static int kicker_rest=0;	// motor count at the rest position
+static int kicker_ready=0;	// 1 once we've read the rest position
+
+// send a direct command and wait for the reply. returns 0 if it worked
+static int ev3_send(unsigned char *cmd, int len, unsigned char *reply)
+{
+ memset(reply,0,1024);
+ cmd[2]=message_id_counter&0xFF;
+ cmd[3]=(message_id_counter>>8)&0xFF;
+ write(*socket_id,cmd,len);
+ while (read(*socket_id,reply,1023)==0);
+ message_id_counter++;
+ return reply[4]==0x02?0:-1;
+}
+
+// turn a motor 'degrees' at 'power' (sign = direction), then brake and hold
+static int motor_step(char port_id, char power, int degrees)
+{
+ unsigned char reply[1024];
+ unsigned char cmd[22]={LC0(20),0x00, 0x00,0x00, 0x00, 0x00,0x00, opOUTPUT_STEP_POWER, 0x00, 0x00, 0x81,0x00,
+                        LC2_byte0(),0,0,			// ramp up (0 degrees)
+                        LC2_byte0(),0,0,			// constant part, filled in below
+                        LC2_byte0(),0,0,			// ramp down (0 degrees)
+                        LC0(1)};				// brake at the end
+
+ if (power>100||power<-100||degrees<=0) return -1;
+ cmd[9]=port_id;
+ cmd[11]=power;
+ cmd[16]=LX_byte1(degrees);
+ cmd[17]=LX_byte2(degrees);
+ if (ev3_send(cmd,22,reply))
+ {
+  fprintf(stderr,"motor_step(): command failed\n");
+  return -1;
+ }
+ return 0;
+}
+
+// read a motor's rotation count (degrees). port_no is 0-3 for A-D
+static int motor_count(int port_no, int *count)
+{
+ unsigned char reply[1024];
+ unsigned char cmd[11]={0x09,0x00, 0x00,0x00, 0x00, 0x04,0x00, opOUTPUT_GET_COUNT, LC0(0), LC0(port_no), 0x60};
+
+ if (ev3_send(cmd,11,reply))
+ {
+  fprintf(stderr,"motor_count(): command failed\n");
+  return -1;
+ }
+ *count=*((int *)&reply[5]);
+ return 0;
+}
+
+// call once while the kicker is at rest (done after self-ID)
+void kicker_init(void)
+{
+ if (kicker_ready) return;
+ if (motor_count(KICKER_PORT_NO,&kicker_rest)==0)
+ {
+  kicker_ready=1;
+  fprintf(stderr,"kicker rest position = %d\n",kicker_rest);
+ }
+}
+
+// bring the kicker back to where it started
+static void kicker_return(void)
+{
+ int now,diff;
+
+ if (kicker_ready&&motor_count(KICKER_PORT_NO,&now)==0) diff=now-kicker_rest;
+ else diff=KICKER_DIR*KICKER_DEG;		// couldn't read it, assume a full swing
+ if (diff>2) motor_step(KICKER_PORT,-KICKER_RETURN_POWER,diff);
+ else if (diff<-2) motor_step(KICKER_PORT,KICKER_RETURN_POWER,-diff);
+}
+
+// call every frame until it returns 1 (kicker back at rest). kick(ai,0) cancels
+int kick(struct RoboAI *ai, double power)
+{
+ static int phase=0;		// 0 = at rest, 1 = swinging out, 2 = coming back
+ static double t0=0;
+
+ if (power==0)
+ {
+  if (phase!=0) kicker_return();
+  phase=0;
+  return 1;
+ }
+
+ if (phase==0)
+ {
+  stop(ai);			// don't drive while kicking
+  kicker_init();
+  motor_step(KICKER_PORT,clamp_power(KICKER_DIR*power),KICKER_DEG);
+ }
+ else if (phase==1)
+ {
+  if (now_ms()-t0<KICK_OUT_MS) return 0;
+  kicker_return();
+ }
+ else
+ {
+  if (now_ms()-t0<KICK_BACK_MS) return 0;
+  phase=0;
+  return 1;
+ }
+ phase++;
+ t0=now_ms();
+ return 0;
+}
+
+/*
+ Goals and the spot behind the ball
+*/
+
+// goal we are shooting at (side 0 = our side is the left, so shoot right)
+void goal_position(struct RoboAI *ai, double *gx, double *gy)
+{
+ *gx=ai->st.side==0?FIELD_W:0.0;
+ *gy=FIELD_H/2.0+aim_offset_y;
+}
+
+// goal we are defending
+void own_goal_position(struct RoboAI *ai, double *gx, double *gy)
+{
+ *gx=ai->st.side==0?0.0:FIELD_W;
+ *gy=FIELD_H/2.0;
+}
+
+// unit vector we want to kick the ball along (ball to goal, turned by AIM_TRIM_DEG)
+static int shot_dir(struct RoboAI *ai, double *lx, double *ly)
+{
+ double gx,gy,x,y,a=AIM_TRIM_DEG*DEG;
+
+ if (ai->st.ball==NULL) return 0;
+ goal_position(ai,&gx,&gy);
+ x=gx-ai->st.ball->cx;
+ y=gy-ai->st.ball->cy;
+ if (!unit(&x,&y)) return 0;
+ *lx=x*cos(a)-y*sin(a);
+ *ly=x*sin(a)+y*cos(a);
+ return 1;
+}
+
+// spot behind the ball to line up the kick from. moves closer to the ball if it would be outside the field
+int prekick_point(struct RoboAI *ai, double *px, double *py)
+{
+ double lx,ly,off;
+
+ if (!shot_dir(ai,&lx,&ly)) return 0;
+ for (off=prekick_alignment_offset;off>MIN_OFFSET;off-=10.0)
+ {
+  *px=ai->st.ball->cx-off*lx;
+  *py=ai->st.ball->cy-off*ly;
+  if (in_field(*px,*py)) return 1;
+ }
+ *px=ai->st.ball->cx-MIN_OFFSET*lx;		// ball is right against a wall
+ *py=ai->st.ball->cy-MIN_OFFSET*ly;
+ clamp_to_field(px,py);
+ return 1;
+}
+
+/*
+ Waypoint for going around something at (cx,cy).
+ n is the sideways direction, side picks which way (switches if that's off the field),
+ (fx,fy) is pushed onto the waypoint. If we're right behind the thing we step sideways first.
+*/
+static void go_around(struct RoboAI *ai, double cx, double cy, double nx, double ny, double side,
+                      double off, double fx, double fy, double r, double *tx, double *ty)
+{
+ double sx=ai->st.self->cx, sy=ai->st.self->cy;
+
+ *tx=cx+side*off*nx+fx;
+ *ty=cy+side*off*ny+fy;
+ if (!in_field(*tx,*ty))
+ {
+  side=-side;
+  *tx=cx+side*off*nx+fx;
+  *ty=cy+side*off*ny+fy;
+ }
+ clamp_to_field(tx,ty);
+
+ if (dist_to_segment(cx,cy,sx,sy,*tx,*ty)<0.8*r)
+ {
+  *tx=sx+side*off*nx;
+  *ty=sy+side*off*ny;
+  clamp_to_field(tx,ty);
+ }
+}
+
+// if the way to (tx,ty) goes near the opponent, go around it instead. returns 1 if the target changed
+static int avoid_opponent(struct RoboAI *ai, double *tx, double *ty)
+{
+ double ox,oy,sx,sy,nx,ny;
+
+ if (ai->st.opp==NULL||ai->st.self==NULL) return 0;
+ ox=ai->st.opp->cx;
+ oy=ai->st.opp->cy;
+ sx=ai->st.self->cx;
+ sy=ai->st.self->cy;
+ if (dist_to_segment(ox,oy,sx,sy,*tx,*ty)>=AVOID_R) return 0;
+
+ nx=-(*ty-sy);			// sideways to our path
+ ny=*tx-sx;
+ if (!unit(&nx,&ny)) return 0;
+ go_around(ai,ox,oy,nx,ny,(ox-sx)*nx+(oy-sy)*ny>0?-1.0:1.0,1.4*AVOID_R,0,0,AVOID_R,tx,ty);	// away from the opponent
+ return 1;
+}
+
+/*
+ Picks where to drive to get behind the ball. If the straight line to the
+ kick spot goes through the ball we go to a point beside the ball first.
+ returns 1 = going to the spot, 2 = going around the ball, 3 = going around the opponent, 0 = can't see
+*/
+int approach_target(struct RoboAI *ai, double *tx, double *ty)
+{
+ double px,py,lx,ly,bx,by,sx,sy,clear;
+ int how=1;
+
+ if (ai->st.self==NULL||!prekick_point(ai,&px,&py)||!shot_dir(ai,&lx,&ly)) return 0;
+ bx=ai->st.ball->cx;
+ by=ai->st.ball->cy;
+ sx=ai->st.self->cx;
+ sy=ai->st.self->cy;
+
+ clear=fmin(CLEAR_R,0.8*dist(bx,by,px,py));	// spot can be close to the ball near walls
+ *tx=px;
+ *ty=py;
+ if (dist_to_segment(bx,by,sx,sy,px,py)<clear)
+ {
+  // ball is in the way, go around it on whichever side we're already on
+  go_around(ai,bx,by,ly,-lx,(sx-bx)*ly-(sy-by)*lx>=0?1.0:-1.0,1.5*CLEAR_R,-0.2*CLEAR_R*lx,-0.2*CLEAR_R*ly,CLEAR_R,tx,ty);
+  how=2;
+ }
+ if (avoid_opponent(ai,tx,ty)) return 3;
+ return how;
+}
+
+int in_prekick_position(struct RoboAI *ai)
+{
+ double px,py;
+
+ if (ai->st.self==NULL||!prekick_point(ai,&px,&py)) return 0;
+ return dist(ai->st.self->cx,ai->st.self->cy,px,py)<prekick_position_tolerance;
+}
+
+int is_goal(struct RoboAI *ai)
+{
+ if (ai->st.ball==NULL) return 0;
+ if (ai->st.side==0) return ai->st.ball->cx>FIELD_W-GOAL_LINE_MARGIN;
+ return ai->st.ball->cx<GOAL_LINE_MARGIN;
+}
+
+/*
+ Get behind the ball and kick it at the goal. Used by penalty (base=100),
+ chase (base=200) and soccer (base=60).
+  base+1 : drive to the spot behind the ball
+  base+2 : turn to face the goal
+  base+3 : creep up to the ball
+  base+4 : kick
+ returns 1 when the kick is done
+*/
+int approach_and_kick(struct RoboAI *ai, int base)
+{
+ static double best_bd=1e9;	// closest we got to the ball while creeping
+ static int stuck=0;		// frames without getting closer
+ int step=ai->st.state-base, how, wall;
+ double tx,ty,hx,hy,ang,err,bd,lx,ly,along,sx,sy,bx,by,px,py;
+
+ if (step==4)
+ {
+  if (!kick(ai,KICK_POWER)) return 0;
+  fprintf(stderr,"kick done, state=%d\n",ai->st.state);
+  return 1;
+ }
+
+ how=approach_target(ai,&tx,&ty);
+ if (how==0||!shot_dir(ai,&lx,&ly))
+ {
+  stop(ai);		// lost the ball or the bot
+  return 0;
+ }
+ sx=ai->st.self->cx;
+ sy=ai->st.self->cy;
+ bx=ai->st.ball->cx;
+ by=ai->st.ball->cy;
+ bd=dist(sx,sy,bx,by);
+
+ // ball in a corner: there's no room behind it, so the kick spot ends up right beside the ball.
+ // then just face the ball and kick it out instead of trying to line up with the goal
+ wall=prekick_point(ai,&px,&py)&&dist(px,py,bx,by)<BALL_REACH&&bd>1.0;
+ if (wall)
+ {
+  lx=(bx-sx)/bd;
+  ly=(by-sy)/bd;
+ }
+
+ ai->DPhead=addLine(ai->DPhead,(int)bx,(int)by,(int)(bx+lx*600),(int)(by+ly*600),0,255,255);	// shot line (cyan)
+ fprintf(stderr,"state=%d target=%d to_target=%.0f ball_dist=%.0f\n",ai->st.state,how,dist(sx,sy,tx,ty),bd);
+
+ if (step==1)
+ {
+  if (in_prekick_position(ai))
+  {
+   stop(ai);
+   ai->st.state=base+2;
+  }
+  else move_to(ai,tx,ty);
+ }
+ else if (step==2)
+ {
+  if (!in_prekick_position(ai)&&dist(sx,sy,tx,ty)>2.0*prekick_position_tolerance)
+   ai->st.state=base+1;		// ball moved or we got pushed
+  else if (set_heading(ai,lx,ly))
+  {
+   best_bd=1e9;
+   stuck=0;
+   ai->st.state=base+3;
+  }
+ }
+ else if (step==3)
+ {
+  if (!get_heading(ai,&hx,&hy))
+  {
+   stop(ai);
+   return 0;
+  }
+  along=(sx-bx)*lx+(sy-by)*ly;		// < 0 means we're behind the ball
+  err=signed_angle(hx,hy,lx,ly);
+
+  if ((!wall&&along>-0.5*BALL_REACH)||bd>prekick_alignment_offset+2.0*prekick_position_tolerance)
+  {
+   stop(ai);		// not behind the ball anymore, start again
+   ai->st.state=base+1;
+   return 0;
+  }
+  if (fabs(err)>3.0*prekick_angle_tolerance*DEG)
+  {
+   stop(ai);		// too far off, turn again
+   ai->st.state=base+2;
+   return 0;
+  }
+
+  if (bd<best_bd-3.0)
+  {
+   best_bd=bd;
+   stuck=0;
+  }
+  else stuck++;		// not getting closer, probably pushing the ball
+
+  if (bd<BALL_REACH||stuck>=PUSH_FRAMES)
+  {
+   if (fabs(err)>KICK_ANGLE_TOL*DEG) rotate(ai,err);	// ball is at the tongs but we're not lined up yet
+   else
+   {
+    stop(ai);
+    ai->st.state=base+4;
+   }
+   return 0;
+  }
+
+  // steer towards a point on the shot line a bit ahead of us
+  if (!angle_to(ai,bx+(along+LOOKAHEAD)*lx,by+(along+LOOKAHEAD)*ly,&ang))
+  {
+   stop(ai);
+   return 0;
+  }
+  if (bd>BALL_REACH+CREEP_SLOW_DIST) drive_steer(CREEP_FAST,ang);
+  else drive_steer(CREEP_POWER,ang);
+ }
+ return 0;
+}
+
+/*********************
+ STATE CHECK FUNCTIONS
+ *********************/
+
+// 1 if we have the ball, 2 if the opponent does, 0 if neither, -1 if we can't tell
+int check_possession(struct RoboAI *ai)
+{
+ double d_self,d_opp=1e9;		// no opponent on the field = it's far away
+
+ if (ai->st.ball==NULL||ai->st.self==NULL) return -1;
+ d_self=dist(ai->st.self->cx,ai->st.self->cy,ai->st.ball->cx,ai->st.ball->cy);
+ if (ai->st.opp!=NULL) d_opp=dist(ai->st.opp->cx,ai->st.opp->cy,ai->st.ball->cx,ai->st.ball->cy);
+
+ if (d_self<POSSESSION_TOLERANCE&&d_self<=d_opp) return 1;
+ if (d_opp<OPP_POSSESSION_TOLERANCE) return 2;
+ return 0;
+}
+
+int is_ball_near_edge(struct RoboAI *ai)
+{
+ double x,y;
+
+ if (ai->st.ball==NULL) return -1;
+ x=ai->st.ball->cx;
+ y=ai->st.ball->cy;
+ return fmin(FIELD_W-x,fmin(x,fmin(FIELD_H-y,y)))<EDGE_TOLERANCE;
+}
+
+// 2 if above the middle (top of the screen), 1 if below, 0 if centre
+static int which_half(double y)
+{
+ if (y+CENTER_RANGE<FIELD_H/2.0) return 2;
+ if (y>FIELD_H/2.0+CENTER_RANGE) return 1;
+ return 0;
+}
+
+// no opponent counts as centre
+int opponent_position(struct RoboAI *ai)
+{
+ if (ai->st.opp==NULL) return 0;
+ return which_half(ai->st.opp->cy);
+}
+
+int ball_position(struct RoboAI *ai)
+{
+ if (ai->st.ball==NULL) return -1;
+ return which_half(ai->st.ball->cy);
+}
+
+// what we defend against: the ball, or the opponent if we can't see the ball
+static struct blob *defense_ref(struct RoboAI *ai)
+{
+ if (ai->st.ball!=NULL) return ai->st.ball;
+ return ai->st.opp;
+}
+
+// 1 iff we're on the line between the ball (or opponent) and our own goal
+int in_defense_position(struct RoboAI *ai)
+{
+ struct blob *ref=defense_ref(ai);
+ double gx,gy,sgx,sgy,rgx,rgy,ns,nr;
+
+ if (ai->st.self==NULL||ref==NULL) return -1;
+ own_goal_position(ai,&gx,&gy);
+ sgx=ai->st.self->cx-gx;
+ sgy=ai->st.self->cy-gy;
+ rgx=ref->cx-gx;
+ rgy=ref->cy-gy;
+ ns=sqrt(sgx*sgx+sgy*sgy);
+ nr=sqrt(rgx*rgx+rgy*rgy);
+ if (ns<1e-6||nr<1e-6) return 0;
+ if (ns>nr) return 0;			// we're further from our goal than the ball
+ return (sgx*rgx+sgy*rgy)/(ns*nr)>DEFENSE_ALIGN_TOLERANCE;
+}
+
+// opponent close and in front of us
+static int opp_blocking(struct RoboAI *ai)
+{
+ double ang;
+
+ if (ai->st.opp==NULL||ai->st.self==NULL) return 0;
+ if (dist(ai->st.self->cx,ai->st.self->cy,ai->st.opp->cx,ai->st.opp->cy)>OPP_CLEAR) return 0;
+ if (!angle_to(ai,ai->st.opp->cx,ai->st.opp->cy,&ang)) return 0;
+ return fabs(ang)<45.0*DEG;
+}
+
+/*********************
+ SOCCER ACTIONS
+ (one motor command per frame)
+ *********************/
+
+// keep a target off our own goal line
+static void keep_off_goal(struct RoboAI *ai, double *tx, double *ty)
+{
+ if (ai->st.side==0&&*tx<GOAL_AREA) *tx=GOAL_AREA;
+ if (ai->st.side==1&&*tx>FIELD_W-GOAL_AREA) *tx=FIELD_W-GOAL_AREA;
+ clamp_to_field(tx,ty);
+}
+
+// spot on the line from our goal to the ball. creep=0 waits near the goal, creep=1 moves up towards the ball
+static int defense_point(struct RoboAI *ai, int creep, double *tx, double *ty)
+{
+ struct blob *ref=defense_ref(ai);
+ double gx,gy,ux,uy,m,d=DEFENSE_DIST;
+
+ if (ref==NULL) return 0;
+ own_goal_position(ai,&gx,&gy);
+ ux=ref->cx-gx;
+ uy=ref->cy-gy;
+ m=sqrt(ux*ux+uy*uy);
+ if (!unit(&ux,&uy)) return 0;
+
+ if (creep&&m-OPP_GAP>d) d=m-OPP_GAP;
+ *tx=gx+d*ux;
+ *ty=gy+d*uy;
+ keep_off_goal(ai,tx,ty);
+ return 1;
+}
+
+// get to the defense spot, then face the ball
+static void soccer_defend(struct RoboAI *ai, int creep)
+{
+ double tx,ty,gx,gy;
+
+ if (ai->st.self==NULL)
+ {
+  stop(ai);
+  return;
+ }
+ if (!creep&&ai->st.opp!=NULL)
+ {
+  // move to defense position: halfway between our goal and the opponent
+  own_goal_position(ai,&gx,&gy);
+  tx=(gx+ai->st.opp->cx)/2.0;
+  ty=(gy+ai->st.opp->cy)/2.0;
+  keep_off_goal(ai,&tx,&ty);
+ }
+ else if (!defense_point(ai,creep,&tx,&ty))
+ {
+  stop(ai);
+  return;
+ }
+ avoid_opponent(ai,&tx,&ty);
+ if (dist(ai->st.self->cx,ai->st.self->cy,tx,ty)>=ARRIVE_TOL) move_to(ai,tx,ty);
+ else if (ai->st.ball!=NULL) set_heading(ai,ai->st.ball->cx-ai->st.self->cx,ai->st.ball->cy-ai->st.self->cy);
+ else stop(ai);
+}
+
+// head for the spot behind the ball (going around it if needed)
+static void soccer_get_ball(struct RoboAI *ai)
+{
+ double tx,ty;
+
+ if (approach_target(ai,&tx,&ty)) move_to(ai,tx,ty);
+ else stop(ai);
+}
+
+// opponent in the way: back up if there's room behind us (and it's not our goal), otherwise stop
+static void back_off(struct RoboAI *ai)
+{
+ double hx,hy,rx,ry,gx,gy;
+
+ own_goal_position(ai,&gx,&gy);
+ if (get_heading(ai,&hx,&hy))
+ {
+  rx=ai->st.self->cx-hx*80.0;
+  ry=ai->st.self->cy-hy*80.0;
+  if (rx>FIELD_MARGIN&&rx<FIELD_W-FIELD_MARGIN&&ry>FIELD_MARGIN&&ry<FIELD_H-FIELD_MARGIN&&fabs(rx-gx)>GOAL_AREA)
+  {
+   move(ai,-REVERSE_POWER);
+   return;
+  }
+ }
+ stop(ai);
+}
+
+// 1 if the ball is right at our tongs
+static int ball_in_tongs(struct RoboAI *ai)
+{
+ double ang;
+
+ if (ai->st.self==NULL||ai->st.ball==NULL) return 0;
+ if (dist(ai->st.self->cx,ai->st.self->cy,ai->st.ball->cx,ai->st.ball->cy)>TONGS_DIST) return 0;
+ if (!angle_to(ai,ai->st.ball->cx,ai->st.ball->cy,&ang)) return 0;
+ return fabs(ang)<TONGS_ANGLE;
+}
+
+// ball close enough to the goal to just shoot
+static int near_goal(struct RoboAI *ai)
+{
+ double gx,gy;
+
+ goal_position(ai,&gx,&gy);
+ return dist(ai->st.ball->cx,ai->st.ball->cy,gx,gy)<SHOOT_DIST;
+}
+
+// how far we're turned away from the shot line (radians). returns 0 if we can't tell
+static int shot_error(struct RoboAI *ai, double *err)
+{
+ double hx,hy,lx,ly;
+
+ if (!shot_dir(ai,&lx,&ly)||!get_heading(ai,&hx,&hy)) return 0;
+ *err=signed_angle(hx,hy,lx,ly);
+ return 1;
+}
+
+/*
+ Carry the ball towards the goal. Returns 1 when it's time to shoot,
+ -1 if we should line up properly instead (dribbled too long without lining up).
+*/
+static int dribble(struct RoboAI *ai, int frames)
+{
+ double err;
+
+ if (!shot_error(ai,&err))
+ {
+  stop(ai);
+  return 0;
+ }
+ if (fabs(err)<KICK_ANGLE_TOL*DEG)
+ {
+  if (near_goal(ai)||frames>=DRIBBLE_MAX) return 1;	// close enough or carried long enough
+ }
+ else if (frames>=DRIBBLE_MAX) return -1;
+
+ drive_steer(DRIBBLE_POWER,err);	// turn so the ball heads along the shot line
+ return 0;
+}
+
+static double sign_of(double v)
+{
+ return v<0?-1.0:1.0;
+}
+
+/*
+ SOCCER (states 1-99)
+   1  : initial state, decide what to do
+   2  : defense (get between the ball and our goal, then creep up)
+   50 : score attempt (go get the ball)
+   51 : score edge   (ball near a wall, aim at the near side of the goal)
+   52 : score center (aim at the middle of the goal)
+   53 : score cross  (aim at the side of the goal away from the opponent)
+   61-64 : shooting, same as penalty/chase (behind ball, aim, creep, kick)
+   70 : dribble (ball in our tongs, carry it towards the goal then kick)
+*/
+void update_state_soccer(struct RoboAI *ai)
+{
+ static int possession_b=0;	// keep last known possession
+ static int dribble_frames=0;	// how long we've been carrying the ball
+ static int gave_up=0;		// 1 after a dribble that didn't work out, until the ball leaves our tongs
+ int r;
+ double err;
+ int x,loops;
+ int in_prekick_position_b,is_ball_near_edge_b,opponent_position_b,ball_position_b,in_defense_position_b;
+ double gx,gy;
+
+ x=check_possession(ai);
+ if (x!=-1) possession_b=x;
+
+ // finish a kick no matter what
+ if (ai->st.state==64)
+ {
+  if (approach_and_kick(ai,60)) ai->st.state=1;	// score -> initial state
+  return;
+ }
+
+ // can't see the ball or ourselves: stop and start over when we can
+ if (ai->st.self==NULL||ai->st.ball==NULL)
+ {
+  stop(ai);
+  ai->st.state=1;
+  return;
+ }
+
+ // don't run into the opponent
+ if (opp_blocking(ai))
+ {
+  if (ai->st.state==70)
+  {
+   ai->st.state=64;		// we have the ball and they're right in front: shoot now
+   fprintf(stderr,"soccer: opponent in front while dribbling, shooting\n");
+   return;
+  }
+  back_off(ai);
+  fprintf(stderr,"soccer: opponent in the way, backing off\n");
+  ai->st.state=1;
+  return;
+ }
+
+ in_prekick_position_b=in_prekick_position(ai);
+ is_ball_near_edge_b=is_ball_near_edge(ai);
+ opponent_position_b=opponent_position(ai);
+ ball_position_b=ball_position(ai);
+ in_defense_position_b=in_defense_position(ai);
+
+ fprintf(stderr,"soccer: state=%d possession=%d edge=%d opp_pos=%d ball_pos=%d defending=%d\n",ai->st.state,possession_b,is_ball_near_edge_b,opponent_position_b,ball_position_b,in_defense_position_b);
+
+ loops=0;
+ reevaluate:
+ if (++loops>8)	// shouldn't happen, but never loop forever inside one frame
+ {
+  stop(ai);
+  return;
+ }
+
+ switch (ai->st.state)
+ {
+  case 1: // initial state
+   if (possession_b==2) ai->st.state=2;	// initial state -> defense
+   else ai->st.state=50;			// initial state -> score attempt
+   goto reevaluate;
+
+  case 2: // defense
+   own_goal_position(ai,&gx,&gy);
+   if (possession_b==2&&dist(gx,gy,ai->st.ball->cx,ai->st.ball->cy)>DEFENSE_DIST)
+   {
+    if (in_defense_position_b==1) soccer_defend(ai,1);	// creep closer to opponent
+    else soccer_defend(ai,0);			// move to defense position
+   }
+   else
+   {
+    ai->st.state=50;	// defense -> score attempt (also clears the ball if it's right by our goal)
+    goto reevaluate;
+   }
+   break;
+
+  case 50: // score attempt
+   aim_offset_y=0;
+   if (possession_b==2)
+   {
+    ai->st.state=2;	// score attempt -> defense
+    goto reevaluate;
+   }
+   if (possession_b==1||in_prekick_position_b)	// we have it (or we're lined up behind it)
+   {
+    if (is_ball_near_edge_b) ai->st.state=51;			// score attempt -> score edge
+    else if (opponent_position_b==ball_position_b) ai->st.state=53;	// score attempt -> score cross
+    else if (opponent_position_b==0) ai->st.state=53;		// score attempt -> score cross
+    else ai->st.state=52;					// score attempt -> score center
+    goto reevaluate;
+   }
+   soccer_get_ball(ai);	// get possession
+   break;
+
+  case 51: // score edge: aim at the side of the goal the ball is on
+   aim_offset_y=sign_of(ai->st.ball->cy-FIELD_H/2.0)*GOAL_AIM_OFFSET;
+   ai->st.state=61;
+   goto reevaluate;
+
+  case 52: // score center
+   aim_offset_y=0;
+   ai->st.state=61;
+   goto reevaluate;
+
+  case 53: // score cross: aim away from the opponent
+   if (opponent_position_b==2) aim_offset_y=GOAL_AIM_OFFSET;		// opponent at the top, aim low
+   else if (opponent_position_b==1) aim_offset_y=-GOAL_AIM_OFFSET;	// opponent at the bottom, aim high
+   else aim_offset_y=-sign_of(ai->st.ball->cy-FIELD_H/2.0)*GOAL_AIM_OFFSET;	// opponent central, shoot across
+   ai->st.state=61;
+   goto reevaluate;
+
+  case 61: case 62: case 63: // shooting
+   if (possession_b==2)
+   {
+    ai->st.state=2;	// opponent took it -> defense
+    goto reevaluate;
+   }
+   // ball at our tongs, facing the goal side and still far from the goal: carry it there
+   if (!ball_in_tongs(ai)) gave_up=0;
+   else if (!gave_up&&!near_goal(ai)&&shot_error(ai,&err)&&fabs(err)<DRIBBLE_START_ANGLE)
+   {
+    dribble_frames=0;
+    ai->st.state=70;	// shooting -> dribble
+    goto reevaluate;
+   }
+   if (approach_and_kick(ai,60)) ai->st.state=1;
+   break;
+
+  case 70: // dribble
+   if (possession_b==2)
+   {
+    ai->st.state=2;	// opponent took it -> defense
+    goto reevaluate;
+   }
+   if (!ball_in_tongs(ai))
+   {
+    ai->st.state=50;	// lost the ball -> score attempt
+    goto reevaluate;
+   }
+   dribble_frames++;
+   r=dribble(ai,dribble_frames);
+   if (r==1) ai->st.state=64;		// dribble -> kick
+   else if (r==-1)
+   {
+    gave_up=1;
+    ai->st.state=61;	// couldn't line up while carrying -> go behind the ball
+   }
+   break;
+
+  default:
+   ai->st.state=1;	// return to initial state
+   goto reevaluate;
+ }
+}
+
+// chase: 201-204, go back to 201 after every kick
+void chase_test(struct RoboAI *ai)
+{
+ if (approach_and_kick(ai,200)) ai->st.state=201;
+}
+
+// penalty: 101-104, then 105 = done
+void update_state_penalty(struct RoboAI *ai)
+{
+ if (ai->st.state==105) return;
+ if (approach_and_kick(ai,100)) ai->st.state=105;
+}
+
+void update_state(struct RoboAI *ai)
+{
+ ai->DPhead=clearDP(ai->DPhead);
+
+ if (ai->st.state<100) update_state_soccer(ai);
+ else if (ai->st.state<200) update_state_penalty(ai);
+ else if (ai->st.state<300) chase_test(ai);
+}
