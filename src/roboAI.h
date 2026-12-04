@@ -151,4 +151,44 @@ struct displayList *clearDP(struct displayList *head);
    playing functionality below.
 *****************************************************************************/
 
+// state machine
+void update_state(struct RoboAI *ai);
+void update_state_soccer(struct RoboAI *ai);
+void update_state_penalty(struct RoboAI *ai);
+void chase_test(struct RoboAI *ai);
+
+// math / heading helpers
+double dist(double x1, double y1, double x2, double y2);
+double signed_angle(double ax, double ay, double bx, double by);
+void heading_init(double x, double y);
+int get_heading(struct RoboAI *ai, double *hx, double *hy);
+int angle_to(struct RoboAI *ai, double tx, double ty, double *ang);
+
+// basic movement (non-blocking, call every frame)
+void stop(struct RoboAI *ai);
+void move(struct RoboAI *ai, double power);
+int rotate(struct RoboAI *ai, double angle);
+int kick(struct RoboAI *ai, double power);
+void kicker_init(void);
+
+// these return 1 when done
+int set_heading(struct RoboAI *ai, double dir_x, double dir_y);
+int move_to(struct RoboAI *ai, double target_x, double target_y);
+
+// ball / goal
+void goal_position(struct RoboAI *ai, double *gx, double *gy);
+void own_goal_position(struct RoboAI *ai, double *gx, double *gy);
+int prekick_point(struct RoboAI *ai, double *px, double *py);
+int approach_target(struct RoboAI *ai, double *tx, double *ty);
+int approach_and_kick(struct RoboAI *ai, int base);
+
+// transition checks
+int in_prekick_position(struct RoboAI *ai);
+int is_goal(struct RoboAI *ai);
+int check_possession(struct RoboAI *ai);	// 1 if self in possession, 2 if opponent, 0 if neither, -1 if unknown
+int is_ball_near_edge(struct RoboAI *ai);
+int opponent_position(struct RoboAI *ai);	// 2 if above the middle, 1 if below, 0 if centre
+int ball_position(struct RoboAI *ai);		// same as above for the ball
+int in_defense_position(struct RoboAI *ai);	// 1 iff between the ball/opponent and our own goal
+
 #endif
